@@ -812,6 +812,85 @@ python3 -m atc_mi_interface -t
 python3 -m atc_mi_interface --test
 ```
 
+## atc_mi_ota: firmware update over BLE
+
+The [atc_mi_ota](atc_mi_interface/atc_mi_ota.py) tool writes a firmware image to the device over Bluetooth, without needing a browser. It is a port of the OTA part of *TelinkMiFlasher.html* and uses the same wire protocol.
+
+The image is validated before anything is written: it must carry the `TLNK` marker, declare a plausible size and match its own trailing CRC32. A corrupted file is rejected before the device is touched.
+
+```bash
+atc_mi_ota -m A4:C1:38:AA:BB:CC -f bin/ATC_v58.bin
+```
+
+Use `-y` to skip the confirmation prompt. On success the device reboots into the new firmware and advertises as `ATC_xxxxxx` after a few seconds.
+
+`--poll` reads the device status every 8 packets, as the web flasher does. It is off by default because over BlueZ these mid-transfer reads tend to drop the link; the device verifies the firmware CRC at the end of the transfer regardless, so a truncated or corrupted upload is still detected.
+
+Summary of the possible invocation modes:
+
+```
+atc_mi_ota
+python3 -m atc_mi_interface.atc_mi_ota
+python3 -m atc_mi_interface -o
+python3 -m atc_mi_interface --ota
+```
+
+## atc_mi_profile: export and apply a configuration as JSON
+
+The [atc_mi_profile](atc_mi_interface/atc_mi_profile.py) tool copies a configuration from one device to others, which is useful when rolling out several thermometers with identical settings: configure one device, export it, then apply the profile to the rest.
+
+```bash
+# read the configuration of a configured device
+atc_mi_profile -m A4:C1:38:AA:BB:CC -e room-sensor.json
+
+# apply it to the next device and name it after its address
+atc_mi_profile -m A4:C1:38:11:22:33 -a room-sensor.json -n "ATC_{mac6}"
+```
+
+In `--name`, `{mac6}` is replaced by the last three bytes of the address.
+
+Settings are stored by meaning rather than as raw configuration bytes, because the same bit means different things on different devices: `cfg.flg` bit 3 is the clock on a LYWSD03MMC but the battery display on a LYWSD02MMC, the advertising-type slot for BTHome v2 moved between firmware 0x45 and 0x48 depending on the hardware, and `cfg.temp_offset` stops being a temperature offset from firmware 0x47 onwards. A profile therefore records the hardware id and firmware version it was taken from, and applying it to a different hardware id, or across the 0x47 change, is refused unless `--force` is given. The hardware version byte and the firmware version itself are never written back.
+
+Applying reads the current configuration first and overlays only the keys present in the profile, then reports each change:
+
+```
+Device A4:C1:38:11:22:33: firmware 5.8, hwver_id 10
+  advertising_type: PVVX -> BTHome_v2
+  show_battery: False -> True
+  connect_latency_ms: 1000 -> 200
+Configuration written (flg=0x27 flg2=0x10)
+```
+
+A profile is plain JSON and can be edited or written by hand:
+
+```json
+{
+  "profile_version": 1,
+  "settings": {
+    "advertising_type": "BTHome_v2",
+    "advertising_interval_ms": 5000,
+    "measure_interval": 12,
+    "show_battery": true,
+    "comfort_smiley": true,
+    "connect_latency_ms": 200
+  },
+  "source": {"firmware": "5.8", "firmware_id": 88, "hwver_id": 10}
+}
+```
+
+Note that `measure_interval` is a multiple of the advertising interval, so the example above measures every 60 seconds while advertising every 5 seconds.
+
+Connecting to these devices is often unreliable when many BLE devices are nearby: a connection can only be established while the device is advertising, so a longer advertising interval also makes connecting slower. The whole exchange is therefore retried, not just the connection (`--attempts`, default 20). Lowering `connect_latency_ms` makes connections noticeably more dependable.
+
+Summary of the possible invocation modes:
+
+```
+atc_mi_profile
+python3 -m atc_mi_interface.atc_mi_profile
+python3 -m atc_mi_interface -p
+python3 -m atc_mi_interface --profile
+```
+
 ## Device configuration
 
 ### Connecting to a LYWSD03MMC thermometer via BLE

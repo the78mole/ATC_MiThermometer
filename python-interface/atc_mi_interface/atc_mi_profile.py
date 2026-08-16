@@ -32,9 +32,13 @@ from bleak import BleakClient, BleakScanner
 
 from .__version__ import __version__
 
-BC_TIMEOUT = 40.0
-SCAN_TIMEOUT = 10.0
-REQUEST_TIMEOUT = 20.0
+# Measured on a LYWSD03MMC: a connection that succeeds is established in
+# 2..6 s and a reply arrives in ~0.1 s. Anything slower is a failed
+# attempt that is better retried than waited out, so these are kept
+# short to cycle through retries quickly.
+BC_TIMEOUT = 20.0
+SCAN_TIMEOUT = 8.0
+REQUEST_TIMEOUT = 10.0
 
 NOTIFY_UUID = "00001f10-0000-1000-8000-00805f9b34fb"
 CHARACTERISTIC_UUID = "00001f1f-0000-1000-8000-00805f9b34fb"
@@ -315,11 +319,13 @@ class ConfigConnection:
     async def request(self, payload: bytes) -> bytes:
         self._pending = asyncio.get_running_loop().create_future()
         try:
-            # Write without response: these devices do not reply to the
-            # config characteristic with a write response, they answer
-            # with a notification.
+            # Write with response, as atc_mi_config does. Measured on a
+            # LYWSD03MMC: with response=True the notification arrives in
+            # ~0.1 s, with response=False it takes 15 s or never comes,
+            # even though the characteristic only advertises the
+            # write-without-response property.
             await self.client.write_gatt_char(
-                CHARACTERISTIC_UUID, payload, response=False)
+                CHARACTERISTIC_UUID, payload, response=True)
             return await asyncio.wait_for(self._pending, REQUEST_TIMEOUT)
         finally:
             self._pending = None
@@ -338,54 +344,35 @@ class ConfigConnection:
             raise ProfileError("name must encode to 1..18 UTF-8 bytes")
         await self.client.write_gatt_char(
             CHARACTERISTIC_UUID, bytes([CMD_ID_DNAME]) + encoded,
-            response=False)
+            response=True)
 
 
-async def connect(address: str, attempts: int, verbosity: bool = False):
-    """Connect to `address`, retrying on failure.
+async def connect(address: str, verbosity: bool = False):
+    """Connect to `address` once.
 
     Connections to these devices frequently time out: the default 2.5 s
     advertising interval and 1 s connection latency make establishing a
     link slow, and more so with many BLE devices nearby. Lowering
     connect_latency_ms in a profile makes this markedly more reliable.
 
-    A full scan is used rather than an early-exit lookup by address, and
-    the caller must always disconnect - a connected device stops
-    advertising and then cannot be found by any scan at all.
+    A full scan is used rather than an early-exit lookup by address,
+    which proved unreliable on BlueZ.
     """
-    last_error = None
-    for attempt in range(1, attempts + 1):
-        try:
-            devices = await BleakScanner.discover(timeout=SCAN_TIMEOUT)
-            device = next(
-                (d for d in devices if d.address.upper() == address.upper()),
-                None)
-            if device is None:
-                raise OSError("device not advertising")
-            client = BleakClient(device, timeout=BC_TIMEOUT)
-            await client.connect()
-            if verbosity:
-                print("Connected on attempt %d" % attempt)
-            return client
-        except Exception as exception:
-            last_error = exception
-            if verbosity:
-                print("Attempt %d/%d: %s" % (
-                    attempt, attempts, type(exception).__name__))
-            if attempt < attempts:
-                await asyncio.sleep(2.0)
-    raise OSError("could not connect to %s after %d attempts: %s" % (
-        address, attempts, last_error))
+    devices = await BleakScanner.discover(timeout=SCAN_TIMEOUT)
+    device = next(
+        (d for d in devices if d.address.upper() == address.upper()), None)
+    if device is None:
+        raise OSError("device not advertising")
+    client = BleakClient(device, timeout=BC_TIMEOUT)
+    await client.connect()
+    if verbosity:
+        print("Connected")
+    return client
 
 
-async def atc_mi_profile(args: argparse.Namespace):
-    """Export or apply a profile. Returns True on success."""
-    profile = None
-    if args.apply:
-        with open(args.apply, encoding="utf-8") as file:
-            profile = json.load(file)
-
-    client = await connect(args.address, args.attempts, args.verbosity)
+async def run_once(args: argparse.Namespace, profile: dict):
+    """One full attempt: connect, exchange, disconnect."""
+    client = await connect(args.address, args.verbosity)
     try:
         connection = ConfigConnection(client)
         await connection.start()
@@ -426,6 +413,35 @@ async def atc_mi_profile(args: argparse.Namespace):
         # becomes invisible to every later scan.
         if client.is_connected:
             await client.disconnect()
+
+
+async def atc_mi_profile(args: argparse.Namespace):
+    """Export or apply a profile. Returns True on success.
+
+    The whole exchange is retried, not just the connection: with many BLE
+    devices nearby a link is often established but the first request then
+    goes unanswered, and retrying the connection alone would not recover.
+    """
+    profile = None
+    if args.apply:
+        with open(args.apply, encoding="utf-8") as file:
+            profile = json.load(file)
+
+    last_error = None
+    for attempt in range(1, args.attempts + 1):
+        try:
+            return await run_once(args, profile)
+        except ProfileError:
+            raise  # a mismatched profile will not fix itself by retrying
+        except Exception as exception:
+            last_error = exception
+            if args.verbosity or attempt == 1:
+                print("Attempt %d/%d: %s" % (
+                    attempt, args.attempts, type(exception).__name__))
+            if attempt < args.attempts:
+                await asyncio.sleep(2.0)
+    raise OSError("no attempt succeeded after %d tries (last: %s)" % (
+        args.attempts, type(last_error).__name__))
 
 
 def main():
