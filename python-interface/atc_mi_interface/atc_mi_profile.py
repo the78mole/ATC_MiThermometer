@@ -52,6 +52,29 @@ PROFILE_VERSION = 1
 # (the "hwver_id <= 15 || 30..33 || 38 || 52" test in TelinkMiFlasher.html)
 LCD_HWVER_IDS = frozenset(range(16)) | {30, 31, 32, 33, 38, 52}
 
+# Hardware ids that are the same device in different board revisions, and
+# therefore interpret the configuration bits identically. A profile may be
+# applied across ids within one family, but not between families.
+#
+# TelinkMiFlasher.html groups these explicitly - see its "LYWSD03MMC" test
+# combining ids 0/3/4/5/10/14 - and its hw_version_str table names all six
+# LYWSD03MMC (revisions B1.4, B1.9, B1.6, B1.7|B2.0, B1.5, B1.6/B1.1).
+HWVER_FAMILIES = {
+    "LYWSD03MMC": frozenset({0, 3, 4, 5, 10, 14}),
+    "MHO-C401": frozenset({1, 8}),
+    "CGG1-M": frozenset({2, 7}),
+    "MJWSD05MMC": frozenset({9, 12}),
+}
+
+
+def hwver_family(hwver_id):
+    """Name of the device family, or the bare id if it stands alone."""
+    for name, ids in HWVER_FAMILIES.items():
+        if hwver_id in ids:
+            return name
+    return "hwver_id %d" % hwver_id
+
+
 ADV_TYPES = {
     0: "ATC1441",
     1: "PVVX",
@@ -221,11 +244,15 @@ def apply_profile(profile: dict, cfg: Config, force: bool = False) -> list:
         raise ProfileError("profile has no 'settings' object")
 
     src_hw = source.get("hwver_id")
-    if src_hw is not None and src_hw != cfg.hwver_id and not force:
+    if (src_hw is not None
+            and hwver_family(src_hw) != hwver_family(cfg.hwver_id)
+            and not force):
         raise ProfileError(
-            "profile is from hwver_id %s but this device is hwver_id %s; "
-            "configuration bits differ between hardware types "
-            "(use --force to apply anyway)" % (src_hw, cfg.hwver_id))
+            "profile is from %s (hwver_id %s) but this device is %s "
+            "(hwver_id %s); configuration bits differ between device types "
+            "(use --force to apply anyway)" % (
+                hwver_family(src_hw), src_hw,
+                hwver_family(cfg.hwver_id), cfg.hwver_id))
     src_fw = source.get("firmware_id")
     if (src_fw is not None and (src_fw < 0x47) != (cfg.ver < 0x47)
             and not force):
