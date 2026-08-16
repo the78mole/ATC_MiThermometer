@@ -48,6 +48,18 @@ TRANSFER_TIMEOUT = 300.0
 OTA_SERVICE_UUID = "00010203-0405-0607-0809-0a0b0c0d1912"
 OTA_CHAR_UUID = "00010203-0405-0607-0809-0a0b0c0d2b12"
 
+# Custom-firmware configuration characteristic, used to read back the
+# running firmware version after an update
+CONFIG_CHAR_UUID = "00001f1f-0000-1000-8000-00805f9b34fb"
+CMD_ID_CFG = 0x55
+
+# Seconds to wait for the device to reboot into the new firmware before
+# reading its version back
+REBOOT_DELAY = 12.0
+
+# Waiting for the configuration reply notification
+REQUEST_TIMEOUT = 12.0
+
 # Status byte read back from OTA_CHAR_UUID
 OTA_STATUS = {
     0: "success",
@@ -144,10 +156,69 @@ def build_packets(firmware: bytes) -> list:
 async def read_ota_status(client, char):
     """Read the device status byte, or None if it could not be read."""
     try:
-        value = await client.read_gatt_char(char)
+        value = await asyncio.wait_for(
+            client.read_gatt_char(char), WRITE_TIMEOUT)
     except Exception:
         return None
     return value[0] if value else None
+
+
+class _ConfigReply:
+    """Collects one notification. A plain object, so it stays a real
+    callable no matter which interpreter calls it."""
+
+    def __init__(self):
+        self.future = asyncio.get_event_loop().create_future()
+
+    def __call__(self, _characteristic, data):
+        if not self.future.done():
+            self.future.set_result(bytes(data))
+
+
+async def read_firmware_version(address, attempts=6, verbosity=False):
+    """Return the running custom-firmware version as (major, minor).
+
+    Returns None if the device cannot be reached, or runs a firmware
+    without the custom configuration characteristic - the original
+    Xiaomi firmware, for instance, before the first update.
+    """
+    for attempt in range(1, attempts + 1):
+        client = None
+        try:
+            devices = await BleakScanner.discover(timeout=SCAN_TIMEOUT)
+            device = next(
+                (d for d in devices if d.address.upper() == address.upper()),
+                None)
+            if device is None:
+                continue
+            client = BleakClient(device, timeout=BC_TIMEOUT)
+            await client.connect()
+            if client.services.get_characteristic(CONFIG_CHAR_UUID) is None:
+                return None  # no custom firmware, nothing to compare
+            reply = _ConfigReply()
+            await client.start_notify(CONFIG_CHAR_UUID, reply)
+            # write-with-response: the reply then arrives in ~0.1 s,
+            # without it in 15 s or not at all
+            await client.write_gatt_char(
+                CONFIG_CHAR_UUID, bytes([CMD_ID_CFG]), response=True)
+            raw = await asyncio.wait_for(reply.future, REQUEST_TIMEOUT)
+            if len(raw) > 1:
+                return (raw[1] >> 4, raw[1] & 0x0F)
+            return None
+        except Exception as exception:
+            if verbosity:
+                print("  version read attempt %d: %s" % (
+                    attempt, type(exception).__name__))
+        finally:
+            # Never leave the link open: a connected device stops
+            # advertising and then no scan can find it again.
+            if client is not None and client.is_connected:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+        await asyncio.sleep(2.0)
+    return None
 
 
 async def flash_once(args: argparse.Namespace, packets: list):
@@ -248,8 +319,7 @@ async def flash_once(args: argparse.Namespace, packets: list):
 
     if not args.quiet:
         print("\r  %d/%d packets (100%%)" % (total, total))
-    print("Update complete. The device reboots into the new firmware;"
-          " it advertises as ATC_xxxxxx and needs a few seconds.")
+    print("All %d packets sent." % total)
     return True
 
 
@@ -275,10 +345,22 @@ async def atc_mi_ota(args: argparse.Namespace):
             print("Aborted.")
             return False
 
+    # Read the running version first, so the update can be confirmed
+    # afterwards. Sending every packet proves nothing: a device that
+    # discards the image reports no error, it simply keeps running what
+    # it had, which is exactly what a lost packet looks like.
+    before = None
+    if args.verify:
+        before = await read_firmware_version(args.address, 3, args.verbosity)
+        print("Firmware before: %s" % (
+            "%d.%d" % before if before else "unknown (no custom firmware?)"))
+
     last_error = None
+    sent = False
     for attempt in range(1, args.attempts + 1):
         try:
-            return await flash_once(args, packets)
+            sent = await flash_once(args, packets)
+            break
         except Exception as exception:
             last_error = exception
             print("Attempt %d/%d failed: %s%s" % (
@@ -286,8 +368,29 @@ async def atc_mi_ota(args: argparse.Namespace):
                 ': %s' % exception if str(exception) else ''))
             if attempt < args.attempts:
                 await asyncio.sleep(3.0)
-    raise OtaError("no attempt succeeded after %d tries (last: %s)" % (
-        args.attempts, type(last_error).__name__))
+    if not sent:
+        raise OtaError("no attempt succeeded after %d tries (last: %s)" % (
+            args.attempts, type(last_error).__name__))
+
+    if not args.verify:
+        print("Update sent. Verification skipped (--no-verify).")
+        return True
+
+    print("Waiting %.0f s for the device to reboot..." % REBOOT_DELAY)
+    await asyncio.sleep(REBOOT_DELAY)
+    after = await read_firmware_version(args.address, 6, args.verbosity)
+    if after is None:
+        raise OtaError(
+            "cannot read the version back - the update may or may not have"
+            " been applied; check the device before retrying")
+    print("Firmware after : %d.%d" % after)
+    if before is not None and after == before:
+        raise OtaError(
+            "device still runs %d.%d: the image was sent but not applied"
+            " (re-flashing the same version looks identical - use"
+            " --no-verify if that is what you intended)" % after)
+    print("Update confirmed: the device now runs %d.%d." % after)
+    return True
 
 
 def main():
@@ -334,6 +437,13 @@ def main():
         type=int,
         default=10,
         help="Max number of attempts to update the device (default=10)")
+    parser.add_argument(
+        "--no-verify",
+        dest='verify',
+        action='store_false',
+        help="Do not read the firmware version back afterwards. Sending"
+             " every packet is not proof: a device that discards the image"
+             " reports nothing and keeps running its old firmware")
     parser.add_argument(
         '-q',
         "--quiet",

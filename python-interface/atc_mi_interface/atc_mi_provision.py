@@ -43,6 +43,8 @@ async def provision(args: argparse.Namespace):
             poll=args.poll,
             quiet=args.quiet,
             verbosity=args.verbosity,
+            attempts=args.attempts,
+            verify=True,  # the configuration step depends on the update
         )
         await atc_mi_ota.atc_mi_ota(ota_args)
         print("Waiting %.0f s for the device to reboot..." % REBOOT_DELAY)
