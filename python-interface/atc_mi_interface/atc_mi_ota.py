@@ -33,6 +33,18 @@ from .__version__ import __version__
 BC_TIMEOUT = 40.0
 SCAN_TIMEOUT = 15.0
 
+# A single packet write must not be able to stall the whole update.
+# Observed over a Raspberry Pi's adapter: one write blocked indefinitely
+# at 98 % of the transfer and the process sat there for 32 minutes. A
+# live link completes a write in milliseconds; if it does not, the link
+# is gone and only retrying the attempt helps.
+WRITE_TIMEOUT = 5.0
+
+# Upper bound for one transfer. A local adapter needs ~15 s for the 5397
+# packets of a full image and a slow link a few minutes, so anything
+# beyond this is a stalled attempt rather than a slow one.
+TRANSFER_TIMEOUT = 300.0
+
 OTA_SERVICE_UUID = "00010203-0405-0607-0809-0a0b0c0d1912"
 OTA_CHAR_UUID = "00010203-0405-0607-0809-0a0b0c0d2b12"
 
@@ -138,32 +150,20 @@ async def read_ota_status(client, char):
     return value[0] if value else None
 
 
-async def atc_mi_ota(args: argparse.Namespace):
-    """Run the OTA update described by `args`. Returns True on success."""
-    with open(args.firmware, "rb") as file:
-        data = file.read()
-    size = validate_firmware(data)
-    firmware = data[:size]
-    packets = build_packets(firmware)
+async def flash_once(args: argparse.Namespace, packets: list):
+    """One full attempt: find the device, transfer, disconnect."""
     total = len(packets)
-    print("Firmware %s: %d bytes, %d packets" % (
-        args.firmware, size, total))
-
-    if not args.yes:
-        print("This overwrites the firmware of %s over Bluetooth." %
-              args.address)
-        if input("Proceed? [y/N] ").strip().lower() != "y":
-            print("Aborted.")
-            return False
 
     # Resolve the device once and reuse it. The device leaves OTA mode if
     # the transfer stalls (bls_ota_setTimeout, 16 s, in src/ble.c), so
     # re-scanning between the handshake and the data stream would consume
     # most of that window and the transfer would time out part-way.
-    device = await BleakScanner.find_device_by_address(
-        args.address, timeout=SCAN_TIMEOUT)
+    devices = await BleakScanner.discover(timeout=SCAN_TIMEOUT)
+    device = next(
+        (d for d in devices if d.address.upper() == args.address.upper()),
+        None)
     if device is None:
-        raise OtaError("device %s not found" % args.address)
+        raise OtaError("device %s not advertising" % args.address)
 
     client = BleakClient(device, timeout=BC_TIMEOUT)
     await client.connect()
@@ -177,8 +177,12 @@ async def atc_mi_ota(args: argparse.Namespace):
                 % OTA_CHAR_UUID)
 
         await asyncio.sleep(0.5)
-        await client.write_gatt_char(char, b"\x00\xff", response=False)
-        await client.write_gatt_char(char, b"\x01\xff", response=False)
+        await asyncio.wait_for(
+            client.write_gatt_char(char, b"\x00\xff", response=False),
+            WRITE_TIMEOUT)
+        await asyncio.wait_for(
+            client.write_gatt_char(char, b"\x01\xff", response=False),
+            WRITE_TIMEOUT)
         await asyncio.sleep(0.3)
 
         # Some devices reset the link when entering OTA mode. Rejoin at
@@ -192,13 +196,25 @@ async def atc_mi_ota(args: argparse.Namespace):
             if char is None:
                 raise OtaError("OTA characteristic vanished after reconnect")
 
+        deadline = asyncio.get_running_loop().time() + TRANSFER_TIMEOUT
         for index, packet in enumerate(packets):
             # BlueZ accepts write-without-response into a local queue even
             # after the peer is gone, which would fake a complete transfer.
             if not client.is_connected:
                 raise OtaError("device disconnected after %d of %d packets"
                                % (index, total))
-            await client.write_gatt_char(char, packet, response=False)
+            if asyncio.get_running_loop().time() > deadline:
+                raise OtaError(
+                    "transfer stalled: only %d of %d packets in %.0f s"
+                    % (index, total, TRANSFER_TIMEOUT))
+            try:
+                await asyncio.wait_for(
+                    client.write_gatt_char(char, packet, response=False),
+                    WRITE_TIMEOUT)
+            except asyncio.TimeoutError:
+                raise OtaError(
+                    "write blocked for %.0f s at packet %d of %d"
+                    % (WRITE_TIMEOUT, index, total))
             if args.poll and (index + 1) % 8 == 0:
                 status = await read_ota_status(client, char)
                 if status:
@@ -210,10 +226,12 @@ async def atc_mi_ota(args: argparse.Namespace):
                     end="", flush=True)
 
         last = total - 1
-        await client.write_gatt_char(
-            char,
-            b"\x02\xff" + struct.pack("<HH", last, (~last) & 0xFFFF),
-            response=False)
+        await asyncio.wait_for(
+            client.write_gatt_char(
+                char,
+                b"\x02\xff" + struct.pack("<HH", last, (~last) & 0xFFFF),
+                response=False),
+            WRITE_TIMEOUT)
         await asyncio.sleep(0.5)
 
         # On success the device reboots into the new firmware, so losing
@@ -233,6 +251,43 @@ async def atc_mi_ota(args: argparse.Namespace):
     print("Update complete. The device reboots into the new firmware;"
           " it advertises as ATC_xxxxxx and needs a few seconds.")
     return True
+
+
+async def atc_mi_ota(args: argparse.Namespace):
+    """Run the OTA update described by `args`. Returns True on success.
+
+    The attempt is repeated on failure: with many BLE devices nearby a
+    link is often not established at all, or drops during the transfer.
+    Retrying is safe because the device keeps running its current
+    firmware until a complete, CRC-correct image has been received.
+    """
+    with open(args.firmware, "rb") as file:
+        data = file.read()
+    size = validate_firmware(data)
+    packets = build_packets(data[:size])
+    print("Firmware %s: %d bytes, %d packets" % (
+        args.firmware, size, len(packets)))
+
+    if not args.yes:
+        print("This overwrites the firmware of %s over Bluetooth." %
+              args.address)
+        if input("Proceed? [y/N] ").strip().lower() != "y":
+            print("Aborted.")
+            return False
+
+    last_error = None
+    for attempt in range(1, args.attempts + 1):
+        try:
+            return await flash_once(args, packets)
+        except Exception as exception:
+            last_error = exception
+            print("Attempt %d/%d failed: %s%s" % (
+                attempt, args.attempts, type(exception).__name__,
+                ': %s' % exception if str(exception) else ''))
+            if attempt < args.attempts:
+                await asyncio.sleep(3.0)
+    raise OtaError("no attempt succeeded after %d tries (last: %s)" % (
+        args.attempts, type(last_error).__name__))
 
 
 def main():
@@ -273,6 +328,13 @@ def main():
              " Over BlueZ these mid-transfer reads often drop the link;"
              " the device checks the firmware CRC at the end regardless")
     parser.add_argument(
+        '-t',
+        "--attempts",
+        dest='attempts',
+        type=int,
+        default=10,
+        help="Max number of attempts to update the device (default=10)")
+    parser.add_argument(
         '-q',
         "--quiet",
         dest='quiet',
@@ -297,7 +359,10 @@ def main():
         print('\nInterrupted')
         sys.exit(2)
     except (InvalidFirmware, OtaError, OSError) as exception:
-        print('Error:', exception)
+        # TimeoutError is an OSError subclass and carries no message
+        print('Error: %s%s' % (
+            type(exception).__name__,
+            ': %s' % exception if str(exception) else ''))
         sys.exit(1)
     if ret is False:
         sys.exit(1)
