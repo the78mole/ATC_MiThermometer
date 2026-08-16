@@ -8,6 +8,7 @@ from . import atc_mi_advertising
 from . import atc_mi_config
 from . import atc_mi_format_test
 from . import atc_mi_ota
+from . import atc_mi_profile
 from .__version__ import __version__
 
 def main():
@@ -15,8 +16,9 @@ def main():
         prog='atc_mi_interface',
         description='Subsequent options must follow, related to the selected '
             'tool. The first argument is the option which selects the tool '
-            '(advertising, config, ota, or test) and must be separated from '
-            'the subsequent tool options, to be placed in other arguments.',
+            '(advertising, config, ota, profile, or test) and must be '
+            'separated from the subsequent tool options, to be placed in '
+            'other arguments.',
         epilog='atc_mi_interface tools')
     config_group = parser.add_mutually_exclusive_group(required=True)
     config_group.add_argument(
@@ -37,6 +39,12 @@ def main():
         dest='ota',
         action='store_true',
         help="Run the atc_mi_ota tool")
+    config_group.add_argument(
+        '-p',
+        "--profile",
+        dest='profile',
+        action='store_true',
+        help="Run the atc_mi_profile tool")
     config_group.add_argument(
         '-t',
         "--test",
@@ -70,6 +78,8 @@ def main():
         atc_mi_config.main()
     if args.ota:
         atc_mi_ota.main()
+    if args.profile:
+        atc_mi_profile.main()
     if args.test:
         atc_mi_format_test.main()
 

@@ -108,6 +108,7 @@ setup(
             "atc_mi_config=atc_mi_interface.atc_mi_config:main",
             "atc_mi_advertising=atc_mi_interface.atc_mi_advertising:main",
             "atc_mi_ota=atc_mi_interface.atc_mi_ota:main",
+            "atc_mi_profile=atc_mi_interface.atc_mi_profile:main",
             "atc_mi_format_test=atc_mi_interface.atc_mi_format_test:main"
         ]
     },
