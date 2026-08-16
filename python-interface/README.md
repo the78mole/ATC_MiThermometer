@@ -835,6 +835,28 @@ python3 -m atc_mi_interface -o
 python3 -m atc_mi_interface --ota
 ```
 
+## atc_mi_provision: flash and configure in one step
+
+The [atc_mi_provision](atc_mi_interface/atc_mi_provision.py) tool runs *atc_mi_ota* and then *atc_mi_profile*, which is the usual sequence when setting up a device that still has the original firmware:
+
+```bash
+atc_mi_provision -m A4:C1:38:AA:BB:CC -f bin/ATC_v58.bin \
+                 -a room-sensor.json -n "ATC_{mac6}"
+```
+
+The firmware image is validated before anything is written, so a bad file fails before the device is touched, and the tool waits for the device to reboot into the new firmware before configuring it.
+
+Use `--skip-flash` on a device that already runs the custom firmware, or `--skip-config` to only update the firmware. `-y` skips the single confirmation prompt covering both steps.
+
+Summary of the possible invocation modes:
+
+```
+atc_mi_provision
+python3 -m atc_mi_interface.atc_mi_provision
+python3 -m atc_mi_interface -P
+python3 -m atc_mi_interface --provision
+```
+
 ## atc_mi_profile: export and apply a configuration as JSON
 
 The [atc_mi_profile](atc_mi_interface/atc_mi_profile.py) tool copies a configuration from one device to others, which is useful when rolling out several thermometers with identical settings: configure one device, export it, then apply the profile to the rest.
